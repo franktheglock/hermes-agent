@@ -197,6 +197,7 @@ def _web_requires_env() -> list[str]:
         "TAVILY_API_KEY",
         "FIRECRAWL_API_KEY",
         "FIRECRAWL_API_URL",
+        "SEARXNG_BASE_URL",
     ]
     if managed_nous_tools_enabled():
         requires.extend(
@@ -1081,6 +1082,178 @@ def _duckduckgo_search(query: str, limit: int = 5) -> dict:
         return {"success": False, "error": str(e)}
 
 
+# ─── SearXNG Extract ─────────────────────────────────────────────────────────
+
+def _searxng_extract(urls: List[str]) -> List[Dict[str, Any]]:
+    """Extract content from URLs using a SearXNG instance.
+
+    SearXNG doesn't have a built-in scrape API, but a public/pre-configured
+    SearXNG instance can act as a proxy for basic extraction via its search
+    engine results. This uses a simple fetch + readability extraction when
+    a SearXNG base URL is configured.
+    """
+    results = []
+    base_url = os.getenv("SEARXNG_BASE_URL", "").rstrip("/")
+
+    if not base_url:
+        return [{"url": url, "title": "", "content": "", "error": "SEARXNG_BASE_URL not configured"} for url in urls]
+
+    # Try to use the SearXNG scrape endpoint if available (some instances expose it)
+    # Otherwise fall back to direct httpx fetch
+    for url in urls:
+        try:
+            # First try: use SearXNG's built-in scrape if the instance supports it
+            scrape_url = f"{base_url}/scrape"
+            try:
+                with httpx.Client(timeout=30.0) as client:
+                    resp = client.get(scrape_url, params={"url": url})
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        results.append({
+                            "url": url,
+                            "title": data.get("title", ""),
+                            "content": data.get("text", data.get("content", "")),
+                            "raw_content": data.get("raw_content", ""),
+                            "metadata": {"sourceURL": url},
+                        })
+                        continue
+            except Exception:
+                pass  # Fall through to direct fetch
+
+            # Second try: direct HTTP fetch with basic HTML parsing
+            with httpx.Client(timeout=30.0, follow_redirects=True) as client:
+                resp = client.get(url)
+                resp.raise_for_status()
+                html = resp.text
+
+            results.append(_html_extract_result(url, html))
+
+        except Exception as e:
+            logger.debug("SearXNG extract failed for %s: %s", url, e)
+            results.append({
+                "url": url,
+                "title": "",
+                "content": "",
+                "raw_content": "",
+                "error": f"SearXNG extract failed: {e}",
+            })
+
+    return results
+
+
+# ─── DuckDuckGo Extract ───────────────────────────────────────────────────────
+
+def _duckduckgo_extract(urls: List[str]) -> List[Dict[str, Any]]:
+    """Extract content from URLs using basic HTTP fetch.
+
+    DuckDuckGo doesn't provide a scraping API, so this uses direct HTTP fetches
+    with basic HTML parsing for content extraction.
+    """
+    results = []
+
+    for url in urls:
+        try:
+            with httpx.Client(timeout=30.0, follow_redirects=True) as client:
+                resp = client.get(url)
+                resp.raise_for_status()
+                html = resp.text
+
+            results.append(_html_extract_result(url, html))
+
+        except Exception as e:
+            logger.debug("DuckDuckGo extract failed for %s: %s", url, e)
+            results.append({
+                "url": url,
+                "title": "",
+                "content": "",
+                "raw_content": "",
+                "error": f"DuckDuckGo extract failed: {e}",
+            })
+
+    return results
+
+
+# ─── Shared HTML Extraction (stdlib-only) ─────────────────────────────────────
+
+def _html_extract_result(url: str, html: str) -> Dict[str, Any]:
+    """Parse HTML and extract title + main text content using stdlib html.parser."""
+    from html.parser import HTMLParser
+
+    class _ContentExtractor(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.in_title = False
+            self.title = ""
+            self.in_article = False
+            self.in_main = False
+            self.in_body = False
+            self.in_nav = False
+            self.in_header = False
+            self.in_footer = False
+            self.in_aside = False
+            self.in_script = True   # skip by default
+            self.in_style = True    # skip by default
+            self.skip_depth = 0
+            self.text_parts: List[str] = []
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "script":
+                self.in_script = True
+                self.skip_depth += 1
+            elif tag == "style":
+                self.in_style = True
+                self.skip_depth += 1
+            elif tag in ("nav", "header", "footer", "aside"):
+                setattr(self, f"in_{tag}", True)
+                self.skip_depth += 1
+            elif tag == "title":
+                self.in_title = True
+            elif tag in ("article", "main", "body"):
+                setattr(self, f"in_{tag}", True)
+
+        def handle_endtag(self, tag):
+            if tag == "script":
+                self.in_script = False
+                self.skip_depth = max(0, self.skip_depth - 1)
+            elif tag == "style":
+                self.in_style = False
+                self.skip_depth = max(0, self.skip_depth - 1)
+            elif tag in ("nav", "header", "footer", "aside"):
+                setattr(self, f"in_{tag}", False)
+                self.skip_depth = max(0, self.skip_depth - 1)
+            elif tag == "title":
+                self.in_title = False
+            elif tag in ("article", "main", "body"):
+                setattr(self, f"in_{tag}", False)
+
+        def handle_data(self, data):
+            if self.skip_depth > 0:
+                return
+            if self.in_title:
+                self.title += data
+            elif self.in_article or self.in_main or self.in_body:
+                self.text_parts.append(data)
+
+        def get_result(self):
+            text = re.sub(r"\n{3,}", "\n\n", "\n".join(self.text_parts)).strip()
+            return self.title.strip(), text
+
+    parser = _ContentExtractor()
+    try:
+        parser.feed(html)
+    except Exception:
+        pass
+    title, text = parser.get_result()
+
+    return {
+        "url": url,
+        "title": title,
+        "content": text,
+        "raw_content": text,
+        "metadata": {"sourceURL": url},
+    }
+
+
 # ─── Parallel Search & Extract Helpers ────────────────────────────────────────
 
 def _parallel_search(query: str, limit: int = 5) -> dict:
@@ -1395,6 +1568,12 @@ async def web_extract_tool(
                     "include_images": False,
                 })
                 results = _normalize_tavily_documents(raw, fallback_url=safe_urls[0] if safe_urls else "")
+            elif backend == "searxng":
+                logger.info("SearXNG extract: %d URL(s)", len(safe_urls))
+                results = _searxng_extract(safe_urls)
+            elif backend == "duckduckgo":
+                logger.info("DuckDuckGo extract: %d URL(s)", len(safe_urls))
+                results = _duckduckgo_extract(safe_urls)
             else:
                 # ── Firecrawl extraction ──
                 # Determine requested formats for Firecrawl v2

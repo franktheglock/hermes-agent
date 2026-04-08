@@ -184,7 +184,7 @@ TOOL_CATEGORIES = {
     "web": {
         "name": "Web Search & Extract",
         "setup_title": "Select Search Provider",
-        "setup_note": "Free options: DuckDuckGo (no setup) or SearXNG (self-hosted). A DuckDuckGo search skill is also included.",
+        "setup_note": "Free options: DuckDuckGo (no setup) or SearXNG (self-hosted). A DuckDuckGo search skill is also included. Note: DuckDuckGo and SearXNG backends use basic HTTP fetching for page extraction (not a dedicated scrape API).",
         "icon": "🔍",
         "providers": [
             {
