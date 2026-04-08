@@ -16,6 +16,8 @@ Backend compatibility:
 - Exa: https://exa.ai (search, extract)
 - Firecrawl: https://docs.firecrawl.dev/introduction (search, extract, crawl; direct or derived firecrawl-gateway.<domain> for Nous Subscribers)
 - Parallel: https://docs.parallel.ai (search, extract)
+- SearXNG: https://docs.searxng.org (search, self-hosted or public instances)
+- DuckDuckGo: https://duckduckgo.com (search, no API key required)
 - Tavily: https://tavily.com (search, extract, crawl)
 
 LLM Processing:
@@ -88,7 +90,7 @@ def _get_backend() -> str:
     keys manually without running setup.
     """
     configured = (_load_web_config().get("backend") or "").lower().strip()
-    if configured in ("parallel", "firecrawl", "tavily", "exa"):
+    if configured in ("parallel", "firecrawl", "tavily", "exa", "searxng", "duckduckgo"):
         return configured
 
     # Fallback for manual / legacy config — pick the highest-priority
@@ -99,6 +101,8 @@ def _get_backend() -> str:
         ("parallel", _has_env("PARALLEL_API_KEY")),
         ("tavily", _has_env("TAVILY_API_KEY")),
         ("exa", _has_env("EXA_API_KEY")),
+        ("searxng", _has_env("SEARXNG_BASE_URL")),
+        ("duckduckgo", True),  # DuckDuckGo doesn't require an API key
     )
     for backend, available in backend_candidates:
         if available:
@@ -117,6 +121,10 @@ def _is_backend_available(backend: str) -> bool:
         return check_firecrawl_api_key()
     if backend == "tavily":
         return _has_env("TAVILY_API_KEY")
+    if backend == "searxng":
+        return _has_env("SEARXNG_BASE_URL")
+    if backend == "duckduckgo":
+        return True  # DuckDuckGo doesn't require an API key
     return False
 
 # ─── Firecrawl Client ────────────────────────────────────────────────────────
@@ -955,6 +963,124 @@ def _exa_extract(urls: List[str]) -> List[Dict[str, Any]]:
     return results
 
 
+# ─── SearXNG Search ───────────────────────────────────────────────────────────
+
+def _searxng_search(query: str, limit: int = 5) -> dict:
+    """Search using a SearXNG instance and return results as a dict."""
+    from tools.interrupt import is_interrupted
+    if is_interrupted():
+        return {"error": "Interrupted", "success": False}
+
+    base_url = os.getenv("SEARXNG_BASE_URL", "").rstrip("/")
+    if not base_url:
+        return {"success": False, "error": "SEARXNG_BASE_URL not configured"}
+
+    logger.info("SearXNG search: '%s' (limit=%d)", query, limit)
+
+    search_url = f"{base_url}/search"
+    params = {
+        "q": query,
+        "format": "json",
+        "engines": "",
+        "limit": min(limit, 20),
+    }
+
+    try:
+        with httpx.Client(timeout=30.0) as client:
+            response = client.get(search_url, params=params)
+            response.raise_for_status()
+            data = response.json()
+
+        web_results = []
+        results = data.get("results", []) or []
+        for i, result in enumerate(results[:limit]):
+            web_results.append({
+                "url": result.get("url", ""),
+                "title": result.get("title", ""),
+                "description": result.get("content", ""),
+                "position": i + 1,
+            })
+
+        return {"success": True, "data": {"web": web_results}}
+
+    except Exception as e:
+        logger.error("SearXNG search failed: %s", e)
+        return {"success": False, "error": str(e)}
+
+
+# ─── DuckDuckGo Search ─────────────────────────────────────────────────────────
+
+def _duckduckgo_search(query: str, limit: int = 5) -> dict:
+    """Search using DuckDuckGo HTML and return results as a dict."""
+    from tools.interrupt import is_interrupted
+    if is_interrupted():
+        return {"error": "Interrupted", "success": False}
+
+    logger.info("DuckDuckGo search: '%s' (limit=%d)", query, limit)
+
+    search_url = "https://duckduckgo.com/html/"
+    params = {
+        "q": query,
+        "kl": os.getenv("DUCKDUCKGO_KL", "wt-wt"),
+    }
+
+    try:
+        with httpx.Client(timeout=30.0, follow_redirects=True) as client:
+            response = client.get(search_url, params=params)
+            response.raise_for_status()
+
+        # Parse results from HTML
+        web_results = []
+        # DuckDuckGo HTML results have this structure:
+        # <a class="result__a" href="URL">Title</a>
+        # <a class="result__snippet" href="URL">Description</a>
+        import re
+        html = response.text
+        
+        # Find all result blocks
+        result_pattern = re.compile(
+            r'<a class="result__a"[^>]*href="([^"]*)"[^>]*>([^<]*)</a>.*?<a class="result__snippet"[^>]*>([^<]*(?:<[^>]+>[^<]*)*)</a>',
+            re.DOTALL
+        )
+        
+        for i, match in enumerate(result_pattern.findall(html)):
+            if i >= limit:
+                break
+            url, title, description = match
+            # Clean HTML tags from description
+            description = re.sub(r'<[^>]+>', '', description).strip()
+            web_results.append({
+                "url": url,
+                "title": title.strip(),
+                "description": description,
+                "position": i + 1,
+            })
+
+        if not web_results:
+            # Fallback: try parsing JSON results from the page
+            json_pattern = re.compile(r'data-result="([^"]*)"')
+            for i, match in enumerate(json_pattern.findall(html)):
+                if i >= limit:
+                    break
+                try:
+                    import json as json_mod
+                    result_data = json_mod.loads(match)
+                    web_results.append({
+                        "url": result_data.get("u", ""),
+                        "title": result_data.get("a", ""),
+                        "description": result_data.get("d", ""),
+                        "position": i + 1,
+                    })
+                except Exception:
+                    pass
+
+        return {"success": True, "data": {"web": web_results}}
+
+    except Exception as e:
+        logger.error("DuckDuckGo search failed: %s", e)
+        return {"success": False, "error": str(e)}
+
+
 # ─── Parallel Search & Extract Helpers ────────────────────────────────────────
 
 def _parallel_search(query: str, limit: int = 5) -> dict:
@@ -1110,6 +1236,26 @@ def web_search_tool(query: str, limit: int = 5) -> str:
                 "include_images": False,
             })
             response_data = _normalize_tavily_search_results(raw)
+            debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
+            result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
+            debug_call_data["final_response_size"] = len(result_json)
+            _debug.log_call("web_search_tool", debug_call_data)
+            _debug.save()
+            return result_json
+
+        if backend == "searxng":
+            logger.info("SearXNG search: '%s' (limit: %d)", query, limit)
+            response_data = _searxng_search(query, limit)
+            debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
+            result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
+            debug_call_data["final_response_size"] = len(result_json)
+            _debug.log_call("web_search_tool", debug_call_data)
+            _debug.save()
+            return result_json
+
+        if backend == "duckduckgo":
+            logger.info("DuckDuckGo search: '%s' (limit: %d)", query, limit)
+            response_data = _duckduckgo_search(query, limit)
             debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
             result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
             debug_call_data["final_response_size"] = len(result_json)

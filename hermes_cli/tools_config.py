@@ -184,7 +184,7 @@ TOOL_CATEGORIES = {
     "web": {
         "name": "Web Search & Extract",
         "setup_title": "Select Search Provider",
-        "setup_note": "A free DuckDuckGo search skill is also included — skip this if you don't need a premium provider.",
+        "setup_note": "Free options: DuckDuckGo (no setup) or SearXNG (self-hosted). A DuckDuckGo search skill is also included.",
         "icon": "🔍",
         "providers": [
             {
@@ -235,6 +235,20 @@ TOOL_CATEGORIES = {
                 "env_vars": [
                     {"key": "FIRECRAWL_API_URL", "prompt": "Your Firecrawl instance URL (e.g., http://localhost:3002)"},
                 ],
+            },
+            {
+                "name": "SearXNG",
+                "tag": "Free - self-hosted or use a public instance",
+                "web_backend": "searxng",
+                "env_vars": [
+                    {"key": "SEARXNG_BASE_URL", "prompt": "SearXNG instance URL", "url": "https://searx.be"},
+                ],
+            },
+            {
+                "name": "DuckDuckGo",
+                "tag": "Free - no API key required",
+                "web_backend": "duckduckgo",
+                "env_vars": [],
             },
         ],
     },
